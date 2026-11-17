@@ -1,18 +1,22 @@
 // ==UserScript==
 // @name         eUK Gov Orders (Mobile Version)
-// @version      1.7.1
-// @description  Gov orders widget (Auto-hide ended battles & notify Sheet)
-// @author       ZaraL assisted by Gemini
+// @version      1.8.0
+// @description  Gov orders widget (Auto-hide ended battles & notify Sheet) + Auto-Travel widget (Wellington <-> Castilla y León, Q5 Tickets)
+// @author       ZaraL
 // @match        https://www.erepublik.com/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        unsafeWindow
 // @connect      script.googleusercontent.com
 // @connect      script.google.com
 // @connect      www.erepublik.com
 // ==/UserScript==
 
+// ======================================================================
+// MODULE 1: eUK GOV ORDERS
+// ======================================================================
 (function() {
     'use strict';
 
@@ -621,5 +625,493 @@ function notifySheetBattlesEnded(battleIds) {
         document.addEventListener('DOMContentLoaded', init);
     } else {
         init();
+    }
+})();
+
+
+// ======================================================================
+// MODULE 2: AUTO-TRAVEL (Wellington <-> Castilla y León, Q5 Tickets)
+// ======================================================================
+(function () {
+    'use strict';
+
+    // Page window (needed because this script runs in a sandbox: @grant is not "none")
+    const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+    // ==========================================
+    // CONFIG
+    // ==========================================
+    const CFG = {
+        regions: [
+            { id: 167, name: 'Wellington' },
+            { id: 713, name: 'Castilla y León' }
+        ],
+        kmPerTravel: 19900,
+        presets: [1570000, 1390000],
+        delayMs: 4125,      // game limit is ~5 s between travels
+        jitterMs: 800,      // extra random delay
+        storageKey: 'zaral_travel_ui_state_v3'
+    };
+
+    let running = false;
+    let confirming = false;
+    let runId = 0;
+
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    // ==========================================
+    // GAME HELPERS
+    // ==========================================
+
+    // true = Travel panel shows Q5 Tickets, false = shows currency, null = cannot tell
+    function ticketModeCheck() {
+        const costEl = document.querySelector('#travel_travel_cost');
+        const box = costEl && costEl.closest('small');
+        if (!box) return null;
+        const ngIf = box.getAttribute('ng-if');
+        if (ngIf === 'settings.travelWithTickets' && /Q5\s*Ticket/i.test(box.textContent || '')) return true;
+        if (ngIf === '!settings.travelWithTickets') return false;
+        return null;
+    }
+
+    function getCsrf() {
+        return W.SERVER_DATA && W.SERVER_DATA.csrfToken ? W.SERVER_DATA.csrfToken : null;
+    }
+
+    // Same request the game uses ($j.ajax). Falls back to fetch if $j is not reachable.
+    function travel(regionId) {
+        const token = getCsrf();
+        if (!token) return Promise.reject(new Error('CSRF token not found'));
+
+        const viaFetch = () => fetch('/en/main/travel', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: new URLSearchParams({ _token: token, inRegionId: String(regionId) }).toString()
+        }).then(r => {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+        });
+
+        if (W.$j && typeof W.$j.ajax === 'function') {
+            return new Promise((resolve, reject) => {
+                try {
+                    W.$j.ajax({
+                        type: 'POST',
+                        url: '/en/main/travel',
+                        data: { _token: token, inRegionId: regionId },
+                        dataType: 'json',
+                        success: res => resolve(res),
+                        error: (xhr, textStatus) => reject(new Error(textStatus || 'ajax error'))
+                    });
+                } catch (e) {
+                    viaFetch().then(resolve, reject);
+                }
+            });
+        }
+        return viaFetch();
+    }
+
+    // ==========================================
+    // WARNING POPUP
+    // ==========================================
+    // Resolves true if the user clicks "Accept & start", false otherwise
+    function showWarning({ fromName, jumps, totalKm, verified }) {
+        return new Promise(resolve => {
+            const overlay = document.createElement('div');
+            overlay.id = 'zt-confirm-overlay';
+            overlay.style.cssText = `
+                position: fixed; inset: 0; z-index: 1000001;
+                background: rgba(0,0,0,.65);
+                display: flex; align-items: center; justify-content: center;
+                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            `;
+
+            const paymentLine = verified
+                ? '✅ The Travel panel is set to Q5 Tickets.'
+                : '⚠️ The payment mode could not be verified. Make sure the Travel panel is set to Q5 Tickets.';
+
+            overlay.innerHTML = `
+                <div style="background:#0f172a;color:#e2e8f0;border:1px solid #f59e0b;border-radius:10px;
+                    width:340px;max-width:90vw;padding:18px;box-shadow:0 12px 40px rgba(0,0,0,.7);">
+                    <div style="font-size:16px;font-weight:bold;color:#fbbf24;margin-bottom:10px;">⚠️ Be careful before you start</div>
+                    <div style="font-size:12px;line-height:1.55;color:#cbd5e1;">
+                        <div style="margin-bottom:8px;">
+                            Route: starting from <b>${fromName}</b>, <b>${jumps}</b> jumps
+                            (<b>${totalKm.toLocaleString('en-US')} km</b>).
+                        </div>
+                        <div style="margin-bottom:8px;">${paymentLine}</div>
+                        <div style="margin-bottom:8px;">
+                            The script <b>does not check your ticket balance</b>. Make sure you have enough Q5 Tickets
+                            for all the jumps. If you run out, the game may charge currency instead.
+                        </div>
+                        <div style="margin-bottom:12px;">
+                            Use <b>Stop</b> at any time. A travel already sent may still complete.
+                        </div>
+                    </div>
+                    <div style="display:flex;gap:8px;">
+                        <button id="zt-confirm-cancel" style="flex:1;padding:8px;background:#334155;color:#e2e8f0;border:none;
+                            border-radius:6px;cursor:pointer;font-weight:bold;font-size:12px;">Cancel</button>
+                        <button id="zt-confirm-ok" style="flex:1;padding:8px;background:#16a34a;color:#fff;border:none;
+                            border-radius:6px;cursor:pointer;font-weight:bold;font-size:12px;">Accept &amp; start</button>
+                    </div>
+                </div>
+            `;
+
+            const onKey = e => { if (e.key === 'Escape') close(false); };
+            function close(value) {
+                document.removeEventListener('keydown', onKey, true);
+                overlay.remove();
+                resolve(value);
+            }
+
+            overlay.querySelector('#zt-confirm-cancel').addEventListener('click', () => close(false));
+            overlay.querySelector('#zt-confirm-ok').addEventListener('click', () => close(true));
+            document.addEventListener('keydown', onKey, true);
+            document.body.appendChild(overlay);
+        });
+    }
+
+    // ==========================================
+    // UI STATE
+    // ==========================================
+    function loadState() {
+        try {
+            const s = JSON.parse(localStorage.getItem(CFG.storageKey));
+            if (s && typeof s === 'object') {
+                return {
+                    left: s.left || '15px',
+                    top: s.top || 'auto',
+                    bottom: s.bottom || '15px',
+                    minimized: s.minimized === undefined ? true : Boolean(s.minimized),
+                    region: CFG.regions.some(r => String(r.id) === String(s.region)) ? String(s.region) : String(CFG.regions[0].id)
+                };
+            }
+        } catch (e) {}
+        return { left: '15px', top: 'auto', bottom: '15px', minimized: true, region: String(CFG.regions[0].id) };
+    }
+
+    function saveState(s) {
+        try { localStorage.setItem(CFG.storageKey, JSON.stringify(s)); } catch (e) {}
+    }
+
+    // ==========================================
+    // UI
+    // ==========================================
+    function createUI() {
+        if (document.getElementById('zaral-travel-widget')) return;
+        if (document.getElementById('login_form') || !getCsrf()) return; // not logged in
+
+        const state = loadState();
+        const box = document.createElement('div');
+        box.id = 'zaral-travel-widget';
+        box.style.cssText = `
+            position: fixed; left: ${state.left}; top: ${state.top}; bottom: ${state.bottom};
+            z-index: 999999; user-select: none;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        `;
+
+        box.innerHTML = `
+            <div id="zt-mini" style="display:${state.minimized ? 'flex' : 'none'};align-items:center;gap:6px;
+                background:#1e293b;color:#f8fafc;border:1px solid #3b82f6;border-radius:20px;padding:7px 12px;
+                font-size:12px;font-weight:bold;box-shadow:0 4px 12px rgba(0,0,0,.45);cursor:grab;touch-action:none;">
+                <span>✈️</span><span id="zt-mini-text">Travel</span>
+                <button id="zt-mini-stop" title="Stop" style="display:none;background:#dc2626;color:#fff;border:none;
+                    border-radius:50%;width:20px;height:20px;cursor:pointer;font-size:10px;">⏹</button>
+                <button id="zt-expand" title="Expand" style="background:#334155;color:#93c5fd;border:none;
+                    border-radius:50%;width:20px;height:20px;cursor:pointer;font-size:12px;">+</button>
+            </div>
+
+            <div id="zt-exp" style="display:${state.minimized ? 'none' : 'block'};background:#0f172a;color:#e2e8f0;
+                border:1px solid #334155;border-radius:8px;width:255px;box-shadow:0 8px 20px rgba(0,0,0,.55);overflow:hidden;">
+                <div id="zt-handle" style="background:#1e293b;padding:8px 10px;display:flex;justify-content:space-between;
+                    align-items:center;cursor:grab;border-bottom:1px solid #334155;touch-action:none;">
+                    <span style="font-weight:bold;font-size:12px;color:#60a5fa;">✈️ WLG ⇄ CyL (Q5 Tickets)</span>
+                    <button id="zt-minimize" title="Minimize" style="background:transparent;color:#94a3b8;border:none;
+                        font-size:16px;cursor:pointer;">−</button>
+                </div>
+                <div style="padding:10px;">
+                    <div style="font-size:11px;color:#94a3b8;margin-bottom:6px;">Presets:</div>
+                    <div id="zt-presets" style="display:flex;gap:6px;margin-bottom:8px;"></div>
+
+                    <div style="margin-bottom:8px;">
+                        <label style="display:block;font-size:11px;color:#cbd5e1;margin-bottom:3px;">Target distance (km):</label>
+                        <input type="number" id="zt-km" value="${CFG.presets[0]}" min="1" step="${CFG.kmPerTravel}"
+                            style="width:100%;box-sizing:border-box;padding:5px 7px;background:#1e293b;border:1px solid #475569;
+                            color:#f8fafc;border-radius:4px;font-size:12px;">
+                    </div>
+
+                    <div style="margin-bottom:8px;">
+                        <label style="display:block;font-size:11px;color:#cbd5e1;margin-bottom:3px;">Starting region (where you are now):</label>
+                        <select id="zt-region" style="width:100%;box-sizing:border-box;padding:5px 7px;background:#1e293b;
+                            border:1px solid #475569;color:#f8fafc;border-radius:4px;font-size:12px;">
+                            ${CFG.regions.map(r => `<option value="${r.id}">${r.name}</option>`).join('')}
+                        </select>
+                    </div>
+
+                    <div style="display:flex;gap:6px;margin-bottom:8px;">
+                        <button id="zt-start" style="flex:1;padding:6px;background:#16a34a;color:#fff;border:none;
+                            border-radius:4px;cursor:pointer;font-weight:bold;font-size:12px;">Start</button>
+                        <button id="zt-stop" disabled style="flex:1;padding:6px;background:#dc2626;color:#fff;border:none;
+                            border-radius:4px;cursor:not-allowed;opacity:.5;font-weight:bold;font-size:12px;">Stop</button>
+                    </div>
+                    <div id="zt-status" style="font-size:11px;color:#94a3b8;background:#1e293b;padding:6px;
+                        border-radius:4px;line-height:1.4;white-space:pre-line;">Ready. Set the Travel panel to Q5 Tickets, then press Start.</div>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(box);
+
+        const $ = sel => box.querySelector(sel);
+        const mini = $('#zt-mini'), exp = $('#zt-exp'), miniText = $('#zt-mini-text');
+        const miniStop = $('#zt-mini-stop'), kmInput = $('#zt-km'), regionSel = $('#zt-region');
+        const startBtn = $('#zt-start'), stopBtn = $('#zt-stop'), statusEl = $('#zt-status');
+        const presetsEl = $('#zt-presets');
+
+        regionSel.value = state.region;
+        regionSel.addEventListener('change', () => {
+            state.region = regionSel.value;
+            saveState(state);
+        });
+
+        function status(text, color = '#94a3b8') {
+            statusEl.style.color = color;
+            statusEl.textContent = text;
+        }
+
+        // Presets
+        CFG.presets.forEach(km => {
+            const b = document.createElement('button');
+            b.textContent = km.toLocaleString('en-US') + ' km';
+            b.style.cssText = `flex:1;padding:5px 4px;background:#1d4ed8;color:#fff;border:1px solid #3b82f6;
+                border-radius:4px;font-size:11px;font-weight:bold;cursor:pointer;`;
+            b.addEventListener('click', () => {
+                if (running) return;
+                kmInput.value = km;
+                status(`Target set: ${km.toLocaleString('en-US')} km`, '#93c5fd');
+            });
+            presetsEl.appendChild(b);
+        });
+        const presetBtns = presetsEl.querySelectorAll('button');
+
+        function setControls(isRunning) {
+            running = isRunning;
+            startBtn.disabled = isRunning;
+            startBtn.style.opacity = isRunning ? '.5' : '1';
+            startBtn.style.cursor = isRunning ? 'not-allowed' : 'pointer';
+            stopBtn.disabled = !isRunning;
+            stopBtn.style.opacity = isRunning ? '1' : '.5';
+            stopBtn.style.cursor = isRunning ? 'pointer' : 'not-allowed';
+            miniStop.style.display = isRunning ? 'inline-block' : 'none';
+            kmInput.disabled = isRunning;
+            regionSel.disabled = isRunning;
+            presetBtns.forEach(b => { b.disabled = isRunning; b.style.opacity = isRunning ? '.5' : '1'; });
+            if (!isRunning) miniText.textContent = 'Travel';
+        }
+
+        function finish(text, color) {
+            setControls(false);
+            status(text, color);
+        }
+
+        // Minimize / expand
+        function clamp() {
+            const r = box.getBoundingClientRect();
+            const left = Math.max(0, Math.min(r.left, Math.max(0, window.innerWidth - box.offsetWidth)));
+            const top = Math.max(0, Math.min(r.top, Math.max(0, window.innerHeight - box.offsetHeight)));
+            box.style.left = left + 'px';
+            box.style.top = top + 'px';
+            box.style.bottom = 'auto';
+            state.left = box.style.left; state.top = box.style.top; state.bottom = 'auto';
+            saveState(state);
+        }
+
+        function setMinimized(min) {
+            state.minimized = min;
+            mini.style.display = min ? 'flex' : 'none';
+            exp.style.display = min ? 'none' : 'block';
+            requestAnimationFrame(clamp);
+            saveState(state);
+        }
+
+        $('#zt-minimize').addEventListener('click', e => { e.stopPropagation(); setMinimized(true); });
+        $('#zt-expand').addEventListener('click', e => { e.stopPropagation(); setMinimized(false); });
+
+        // Dragging
+        let dragging = false, sx = 0, sy = 0, il = 0, it = 0;
+
+        function dragStart(e) {
+            if (e.button !== undefined && e.button !== 0) return;
+            if (e.target.closest('button, input, select')) return;
+            dragging = true;
+            sx = e.clientX; sy = e.clientY;
+            const r = box.getBoundingClientRect();
+            il = r.left; it = r.top;
+            box.style.left = il + 'px';
+            box.style.top = it + 'px';
+            box.style.bottom = 'auto';
+            e.preventDefault();
+        }
+
+        function dragMove(e) {
+            if (!dragging) return;
+            const maxL = Math.max(0, window.innerWidth - box.offsetWidth);
+            const maxT = Math.max(0, window.innerHeight - box.offsetHeight);
+            box.style.left = Math.max(0, Math.min(il + e.clientX - sx, maxL)) + 'px';
+            box.style.top = Math.max(0, Math.min(it + e.clientY - sy, maxT)) + 'px';
+        }
+
+        function dragEnd() {
+            if (!dragging) return;
+            dragging = false;
+            state.left = box.style.left; state.top = box.style.top; state.bottom = 'auto';
+            saveState(state);
+        }
+
+        $('#zt-handle').addEventListener('pointerdown', dragStart);
+        mini.addEventListener('pointerdown', dragStart);
+        window.addEventListener('pointermove', dragMove);
+        window.addEventListener('pointerup', dragEnd);
+        window.addEventListener('pointercancel', dragEnd);
+        window.addEventListener('resize', clamp);
+
+        // Stop
+        function manualStop() {
+            if (!running) return;
+            runId++; // invalidates the running loop
+            finish(
+                'Manually stopped.\nIf a travel was in progress it may still have completed.\nCheck your region and set "Starting region" before restarting.',
+                '#fbbf24'
+            );
+        }
+        stopBtn.addEventListener('click', manualStop);
+        miniStop.addEventListener('click', e => { e.stopPropagation(); manualStop(); });
+
+        // ======================================
+        // START
+        // ======================================
+        startBtn.addEventListener('click', async () => {
+            if (running || confirming) return;
+
+            const kmNeeded = Number(kmInput.value);
+            if (!Number.isFinite(kmNeeded) || kmNeeded <= 0) {
+                status('Enter a valid distance.', '#f87171');
+                return;
+            }
+
+            if (!getCsrf()) {
+                status('CSRF token not found.\nRefresh the page.', '#f87171');
+                return;
+            }
+
+            let current = Number(regionSel.value);
+            if (!CFG.regions.some(r => r.id === current)) {
+                status('Select your starting region (Wellington or Castilla y León).', '#f87171');
+                return;
+            }
+
+            // Only blocks when the panel clearly says currency; otherwise the popup warns
+            const mode = ticketModeCheck();
+            if (mode === false) {
+                status('The Travel panel is set to currency.\nSwitch it to Q5 Tickets and press Start.', '#f87171');
+                return;
+            }
+
+            const jumps = Math.ceil(kmNeeded / CFG.kmPerTravel);
+            const totalKm = jumps * CFG.kmPerTravel;
+            const fromName = CFG.regions.find(r => r.id === current).name;
+
+            confirming = true;
+            const accepted = await showWarning({ fromName, jumps, totalKm, verified: mode === true });
+            confirming = false;
+
+            if (!accepted) {
+                status('Cancelled. Nothing was sent.', '#94a3b8');
+                return;
+            }
+
+            const myRun = ++runId;
+            setControls(true);
+            let done = 0;
+            let kmTraveled = 0;
+
+            status(`Starting: ${jumps} jumps (${totalKm.toLocaleString('en-US')} km)`, '#93c5fd');
+
+            while (running && runId === myRun && done < jumps) {
+                const target = CFG.regions.find(r => r.id !== current);
+                status(`Traveling to ${target.name}...\nJump ${done + 1} / ${jumps}`, '#fbbf24');
+
+                let res;
+                try {
+                    res = await travel(target.id);
+                } catch (err) {
+                    if (runId !== myRun) return;
+                    finish('Network error.\nCheck your region and tickets before restarting.', '#f87171');
+                    return;
+                }
+                if (!running || runId !== myRun) return;
+
+                if (!res || res.message !== 'success') {
+                    finish(
+                        `Travel failed:\n${(res && res.message) || 'unknown response'}\n` +
+                        `Stopped at ${kmTraveled.toLocaleString('en-US')} km.`,
+                        '#f87171'
+                    );
+                    return;
+                }
+
+                current = target.id;
+                done++;
+                kmTraveled += CFG.kmPerTravel;
+                miniText.textContent = `${Math.round(kmTraveled / 1000)}k km`;
+
+                // Remember where we are, so the next Start begins from the right region
+                regionSel.value = String(current);
+                state.region = String(current);
+                saveState(state);
+
+                // If the server reports the ticket count, show it and stop at 0
+                const left = Number(res.tickets);
+                const hasLeft = res.tickets !== undefined && res.tickets !== null && res.tickets !== '' && Number.isFinite(left);
+                if (hasLeft && left <= 0) {
+                    finish(
+                        `Out of tickets (server reports 0).\nStopped at ${kmTraveled.toLocaleString('en-US')} km.`,
+                        '#f87171'
+                    );
+                    return;
+                }
+
+                if (done >= jumps) break;
+
+                status(
+                    `In ${target.name}\n` +
+                    (hasLeft ? `Tickets left: ${left}\n` : '') +
+                    `Progress: ${kmTraveled.toLocaleString('en-US')} / ${totalKm.toLocaleString('en-US')} km\n` +
+                    `Jumps: ${done} / ${jumps}`,
+                    '#4ade80'
+                );
+
+                await sleep(CFG.delayMs + Math.random() * CFG.jitterMs);
+            }
+
+            if (running && runId === myRun) {
+                finish(
+                    `Completed.\n${kmTraveled.toLocaleString('en-US')} km in ${done} jumps.\nNow in ${CFG.regions.find(r => r.id === current).name}.`,
+                    '#38bdf8'
+                );
+            }
+        });
+    }
+
+    // ==========================================
+    // INIT
+    // ==========================================
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', createUI, { once: true });
+    } else {
+        createUI();
     }
 })();
