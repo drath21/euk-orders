@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         eUK Gov Orders
+// @name         eUK Gov Orders (Mobile Version)
 // @version      1.8.2
 // @description  Official Government Military Orders & Notices for eUK
 // @author       ZaraL
