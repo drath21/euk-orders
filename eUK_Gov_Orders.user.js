@@ -7,8 +7,8 @@
 // @exclude      *://*.erepublik.com/*/shop*
 // @exclude      *://*.erepublik.com/*/store*
 // @exclude      *://*.erepublik.com/*/gold-bonus*
-// @updateURL    https://github.com/drath21/euk-orders/raw/refs/heads/main/eUK_Gov_Orders.user.js
-// @downloadURL  https://github.com/drath21/euk-orders/raw/refs/heads/main/eUK_Gov_Orders.user.js
+// @updateURL    https://raw.githubusercontent.com/drath21/euk-orders/main/eUK_Gov_Orders.user.js
+// @downloadURL  https://raw.githubusercontent.com/drath21/euk-orders/main/eUK_Gov_Orders.user.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
 // @grant        GM_setValue
