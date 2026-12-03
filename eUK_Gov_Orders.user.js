@@ -1,31 +1,52 @@
 // ==UserScript==
-// @name         eUK Gov Orders (Mobile Version)
-// @version      1.8.1
-// @description  Gov orders widget (Auto-hide ended battles & notify Sheet)
-// @author       ZaraL assisted by Gemini
-// @match        https://www.erepublik.com/*
+// @name         eUK Gov Orders
+// @version      1.8.2
+// @description  Official Government Military Orders & Notices for eUK
+// @author       ZaraL
+// @match        *://*.erepublik.com/*
+// @exclude      *://*.erepublik.com/*/shop*
+// @exclude      *://*.erepublik.com/*/store*
+// @exclude      *://*.erepublik.com/*/gold-bonus*
+// @updateURL    https://raw.githubusercontent.com/TU_USUARIO/TU_REPO/main/euk-gov-orders.user.js
+// @downloadURL  https://raw.githubusercontent.com/TU_USUARIO/TU_REPO/main/euk-gov-orders.user.js
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_info
+// @grant        unsafeWindow
 // @connect      script.googleusercontent.com
 // @connect      script.google.com
 // @connect      www.erepublik.com
+// @connect      raw.githubusercontent.com
 // ==/UserScript==
 
-// ======================================================================
-// MODULE 1: eUK GOV ORDERS
-// ======================================================================
-(function() {
+(function () {
     'use strict';
 
+    // Additional security block if the URL belongs to the shop
+    if (/\/(shop|store|gold-bonus)(\/|$|\?)/i.test(window.location.pathname)) return;
+
+    const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+    // ======================================================================
+    // MODULE: eUK GOV ORDERS
+    // ======================================================================
+    const SCRIPT_VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) ? GM_info.script.version : '1.9.0';
+    const HEADER_META_HTML = `${SCRIPT_VERSION ? `v${SCRIPT_VERSION} • ` : ''}by ZaraL`;
+
+    // Replace this URL with the direct raw link to your hosted .user.js file
+    const SCRIPT_UPDATE_URL = (typeof GM_info !== 'undefined' && GM_info.script && (GM_info.script.downloadURL || GM_info.script.updateURL))
+        || "https://raw.githubusercontent.com/TU_USUARIO/TU_REPO/main/euk-gov-orders.user.js";
+
     const GOV_ORDERS_URL = "https://script.google.com/macros/s/AKfycbyCCcZALnzVeFDHvzi0KUsMpELkSOGW--gT3BEcHKrCEo5wSHfTJmAfNo8nqyFMBFE/exec";
-    
-    const UPDATE_INTERVAL_MS = 60 * 1000; 
-    const EREP_CACHE_TIME_MS = 60 * 1000; 
+    const UPDATE_INTERVAL_MS = 60 * 1000;
+    const EREP_CACHE_TIME_MS = 60 * 1000;
+    const VERSION_CHECK_INTERVAL_MS = 30 * 60 * 1000; // Check for script updates every 30 mins
 
     let lastERepFetchTime = 0;
     let cachedERepData = null;
+    let availableUpdateVersion = null;
 
     GM_addStyle(`
         #gov-orders-inline, #general-orders-inline { background: #242b27; color: #fff; font-family: Arial, sans-serif; border-radius: 4px; box-shadow: 0 2px 4px rgba(0,0,0,0.4); overflow: hidden; font-size: 11px; margin: 10px 0; width: 100%; box-sizing: border-box; }
@@ -33,7 +54,13 @@
         .gow-header { background: #294b6a; padding: 6px 8px; font-weight: bold; display: flex; justify-content: space-between; align-items: center; font-size: 12px; text-transform: uppercase; border-bottom: 1px solid #1a3249; }
         .gow-header.clickable { cursor: pointer; }
         .gow-header.clickable:hover { background: #325b80; }
+        .gow-title { text-transform: none; }
+        .gow-version-tag { font-size: 10px; font-weight: normal; color: #9ec5e8; text-transform: none; margin-left: 6px; letter-spacing: 0.2px; }
+        .gow-header-right { display: flex; align-items: center; gap: 6px; }
         .gow-toggle-btn { font-size: 10px; background: rgba(0,0,0,0.3); padding: 2px 6px; border-radius: 3px; color: #ccc; }
+        .gow-update-badge { background: #22c55e; color: #052e16; font-size: 10px; font-weight: bold; padding: 2px 7px; border-radius: 3px; text-decoration: none; text-transform: none; border: 1px solid #86efac; box-shadow: 0 0 6px rgba(34, 197, 94, 0.7); animation: gowUpdatePulse 1.2s infinite alternate; cursor: pointer; }
+        .gow-update-badge:hover { background: #4ade80; color: #000; }
+        @keyframes gowUpdatePulse { 0% { transform: scale(1); } 100% { transform: scale(1.05); } }
         .gow-container { max-height: none; overflow-y: visible; }
         .gow-container.minimized { display: none; }
         .gow-loading { padding: 12px; text-align: center; color: #aaa; font-style: italic; font-size: 11px; }
@@ -69,6 +96,81 @@
         @keyframes superFlash { 0% { transform: scale(1); background: #ff0055; box-shadow: 0 0 3px #ff0055; } 100% { transform: scale(1.06); background: #ffcc00; color: #000; box-shadow: 0 0 10px #ffcc00; } }
     `);
 
+    function escapeHtml(str) {
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function safeCssColor(c) {
+        c = String(c || '').trim();
+        return /^(#[0-9a-f]{3,8}|[a-z]{3,20})$/i.test(c) ? c : 'inherit';
+    }
+
+    function compareVersions(v1, v2) {
+        const p1 = String(v1).replace(/^v/i, '').split('.').map(Number);
+        const p2 = String(v2).replace(/^v/i, '').split('.').map(Number);
+        const len = Math.max(p1.length, p2.length);
+        for (let i = 0; i < len; i++) {
+            const n1 = p1[i] || 0;
+            const n2 = p2[i] || 0;
+            if (n1 > n2) return 1;
+            if (n1 < n2) return -1;
+        }
+        return 0;
+    }
+
+    function getUpdateBadgeHtml() {
+        if (!availableUpdateVersion) return '';
+        return `<a href="${escapeHtml(SCRIPT_UPDATE_URL)}" target="_blank" rel="noopener noreferrer" class="gow-update-badge" id="gow-update-btn" title="Click to install version ${escapeHtml(availableUpdateVersion)}">⬆️ Update v${escapeHtml(availableUpdateVersion)}</a>`;
+    }
+
+    function injectUpdateBadgeIntoHeader() {
+        if (!availableUpdateVersion) return;
+        const headerRight = document.querySelector('#gov-orders-inline .gow-header-right');
+        if (headerRight && !document.getElementById('gow-update-btn')) {
+            headerRight.insertAdjacentHTML('afterbegin', getUpdateBadgeHtml());
+            const btn = document.getElementById('gow-update-btn');
+            if (btn) {
+                btn.addEventListener('click', (e) => e.stopPropagation());
+            }
+        }
+    }
+
+    function checkForScriptUpdates() {
+        if (!SCRIPT_UPDATE_URL || SCRIPT_UPDATE_URL.includes('TU_USUARIO')) return;
+
+        const now = Date.now();
+        const lastCheck = GM_getValue('gow_last_update_check', 0);
+        const cachedRemoteVer = GM_getValue('gow_remote_version', '');
+
+        if (cachedRemoteVer && compareVersions(cachedRemoteVer, SCRIPT_VERSION) > 0) {
+            availableUpdateVersion = cachedRemoteVer;
+            injectUpdateBadgeIntoHeader();
+        }
+
+        if (now - lastCheck < VERSION_CHECK_INTERVAL_MS) return;
+
+        GM_xmlhttpRequest({
+            method: "GET",
+            url: SCRIPT_UPDATE_URL + (SCRIPT_UPDATE_URL.includes('?') ? '&' : '?') + 't=' + now,
+            onload: function (res) {
+                GM_setValue('gow_last_update_check', Date.now());
+                const match = res.responseText && res.responseText.match(/@version\s+([^\s\r\n]+)/i);
+                if (match && match[1]) {
+                    const remoteVer = match[1].trim();
+                    GM_setValue('gow_remote_version', remoteVer);
+                    if (compareVersions(remoteVer, SCRIPT_VERSION) > 0) {
+                        availableUpdateVersion = remoteVer;
+                        injectUpdateBadgeIntoHeader();
+                    } else {
+                        availableUpdateVersion = null;
+                    }
+                }
+            }
+        });
+    }
+
     function isLoggedIn() {
         if (document.getElementById('login_form') || document.querySelector('input[name="commit_login"]')) return false;
         const citizenId = extractCitizenId();
@@ -85,24 +187,24 @@
 
     function extractCitizenId() {
         try {
-            if (window.SERVER_DATA && window.SERVER_DATA.citizenId) return window.SERVER_DATA.citizenId;
+            if (W.SERVER_DATA && W.SERVER_DATA.citizenId) return W.SERVER_DATA.citizenId;
             const profileLink = document.querySelector('a.user_avatar') || document.querySelector('a[href*="/citizen/profile/"]');
             if (profileLink && profileLink.href) {
                 const match = profileLink.href.match(/\/profile\/(\d+)/);
                 if (match) return match[1];
             }
-        } catch(e) {}
+        } catch (e) {}
         return "0";
     }
 
     function extractCitizenName() {
         try {
-            if (window.SERVER_DATA && window.SERVER_DATA.name) return window.SERVER_DATA.name;
+            if (W.SERVER_DATA && W.SERVER_DATA.name) return W.SERVER_DATA.name;
             const linkName = document.querySelector('.user_info a[href*="/citizen/profile/"]') || document.querySelector('.citizen_info a[href*="/citizen/profile/"]');
             if (linkName && linkName.textContent.trim() !== "") return linkName.textContent.trim();
             const avatar = document.querySelector('.user_avatar img') || document.querySelector('img.avatar');
             if (avatar && avatar.alt) return avatar.alt.trim();
-        } catch(e) {}
+        } catch (e) {}
         return "Unknown";
     }
 
@@ -116,11 +218,11 @@
             const societyLink = document.querySelector('.user_info a[href*="/country/society/"], .user_section a[href*="/country/society/"]');
             if (societyLink && societyLink.href) {
                 const urlParts = societyLink.href.split('/');
-                const countrySlug = urlParts[urlParts.length - 1]; 
+                const countrySlug = urlParts[urlParts.length - 1];
                 return countrySlug.replace(/-/g, ' ').replace(/\?.*$/, '').trim();
             }
-            if (window.SERVER_DATA && window.SERVER_DATA.citizenshipCountryId) return window.SERVER_DATA.citizenshipCountryId;
-        } catch(e) {}
+            if (W.SERVER_DATA && W.SERVER_DATA.citizenshipCountryId) return W.SERVER_DATA.citizenshipCountryId;
+        } catch (e) {}
         return "";
     }
 
@@ -220,7 +322,7 @@
         const noticeMinTime = GM_getValue('gow_notices_minimized_time', 0);
         let isNoticeMinimized = false;
 
-        if (now - noticeMinTime < 5 * 60 * 1000) { 
+        if (now - noticeMinTime < 5 * 60 * 1000) {
             isNoticeMinimized = GM_getValue('gow_notices_minimized', false);
         } else {
             isNoticeMinimized = false;
@@ -241,7 +343,7 @@
             const box = document.getElementById('general-content-box');
 
             if (data && data.error) {
-                container.innerHTML = `<span style="color:#e2403d;">🔒 ${data.error}</span>`;
+                container.innerHTML = `<span style="color:#e2403d;">🔒 ${escapeHtml(data.error)}</span>`;
                 if (countSpan) countSpan.innerText = "0";
                 if (badge) badge.style.display = 'none';
                 return;
@@ -249,12 +351,12 @@
 
             if (data && Array.isArray(data) && data.length > 0) {
                 container.innerHTML = data.map(notice => {
-                    let formattedNotice = notice
+                    let formattedNotice = escapeHtml(notice)
                         .replace(/\[b\](.*?)\[\/b\]/gi, '<b>$1</b>')
                         .replace(/\[i\](.*?)\[\/i\]/gi, '<i>$1</i>')
                         .replace(/\[u\](.*?)\[\/u\]/gi, '<u>$1</u>')
-                        .replace(/\[color=(.*?)\](.*?)\[\/color\]/gi, '<span style="color:$1">$2</span>');
-                    
+                        .replace(/\[color=(.*?)\](.*?)\[\/color\]/gi, (m, c, t) => `<span style="color:${safeCssColor(c)}">${t}</span>`);
+
                     return `<div style="margin-bottom: 6px; border-bottom: 1px dashed #333; padding-bottom: 4px;">• ${formattedNotice}</div>`;
                 }).join('');
 
@@ -275,7 +377,7 @@
         if (cachedNotices && (now - cachedTime < 10 * 60 * 1000)) {
             try {
                 renderNotices(JSON.parse(cachedNotices));
-            } catch(e) {}
+            } catch (e) {}
         } else {
             const citizenId = extractCitizenId();
             const userCountry = extractCitizenCountry();
@@ -285,7 +387,7 @@
             GM_xmlhttpRequest({
                 method: "GET",
                 url: requestUrl,
-                onload: function(res) {
+                onload: function (res) {
                     try {
                         const parsedData = JSON.parse(res.responseText);
                         if (!parsedData.error) {
@@ -293,27 +395,27 @@
                             GM_setValue('gow_notices_time', now);
                         }
                         renderNotices(parsedData);
-                    } catch(e) {
+                    } catch (e) {
                         document.getElementById('general-notices-list').innerHTML = "No active government notices.";
                     }
                 },
-                onerror: function() {
-                    if (cachedNotices) renderNotices(JSON.parse(cachedNotices));
+                onerror: function () {
+                    if (cachedNotices) { try { renderNotices(JSON.parse(cachedNotices)); } catch (e) {} }
                     else document.getElementById('general-notices-list').innerHTML = "Failed to load notices.";
                 }
             });
         }
 
-        document.getElementById('toggle-general-btn').addEventListener('click', function() {
+        document.getElementById('toggle-general-btn').addEventListener('click', function () {
             const box = document.getElementById('general-content-box');
             const btn = document.getElementById('general-toggle-icon');
             const badge = document.getElementById('notice-bell-badge');
             const countElement = document.getElementById('notice-count');
             const count = countElement ? parseInt(countElement.innerText) : 0;
-            
+
             const isMin = box.classList.toggle('minimized');
             btn.textContent = isMin ? '[+] Show' : '[-] Hide';
-            
+
             GM_setValue('gow_notices_minimized', isMin);
             GM_setValue('gow_notices_minimized_time', Date.now());
 
@@ -326,15 +428,15 @@
     function buildOrderHtml(orderData, regionName, invId, defId, zoneIds, winningCountries) {
         let prioCardClass = "";
         let prioBadgeHtml = "";
-        if (orderData.priorityLevel === 1) { 
-            prioCardClass = "gow-prio-1"; 
-            prioBadgeHtml = "<span class='gow-badge gow-badge-1'>PRIO 1</span>"; 
-        } else if (orderData.priorityLevel === 2) { 
-            prioCardClass = "gow-prio-2"; 
-            prioBadgeHtml = "<span class='gow-badge gow-badge-2'>PRIO 2</span>"; 
-        } else if (orderData.priorityLevel === 3) { 
-            prioCardClass = "gow-prio-3"; 
-            prioBadgeHtml = "<span class='gow-badge gow-badge-3'>PRIO 3</span>"; 
+        if (orderData.priorityLevel === 1) {
+            prioCardClass = "gow-prio-1";
+            prioBadgeHtml = "<span class='gow-badge gow-badge-1'>PRIO 1</span>";
+        } else if (orderData.priorityLevel === 2) {
+            prioCardClass = "gow-prio-2";
+            prioBadgeHtml = "<span class='gow-badge gow-badge-2'>PRIO 2</span>";
+        } else if (orderData.priorityLevel === 3) {
+            prioCardClass = "gow-prio-3";
+            prioBadgeHtml = "<span class='gow-badge gow-badge-3'>PRIO 3</span>";
         }
 
         let divsHtml = '';
@@ -342,7 +444,7 @@
             const isPriority = orderData.priorityDivs && orderData.priorityDivs.includes(div);
             const prioClass = isPriority ? 'priority' : '';
             const divLabel = div === 11 ? 'Air' : `D${div}`;
-            
+
             let statusClass = '';
             if (winningCountries && winningCountries[div] !== undefined && winningCountries[div] !== 0) {
                 if (winningCountries[div] === orderData.countryId) {
@@ -351,17 +453,17 @@
                     statusClass = 'gow-div-lose';
                 }
             }
-            
+
             const realZoneId = (zoneIds && zoneIds[div]) ? zoneIds[div] : '';
-            const targetUrl = realZoneId 
-                ? `/en/military/battlefield/${orderData.battleId}/${realZoneId}` 
+            const targetUrl = realZoneId
+                ? `/en/military/battlefield/${orderData.battleId}/${realZoneId}`
                 : `/en/military/battlefield/${orderData.battleId}`;
 
             divsHtml += `<a href="${targetUrl}" class="gow-div ${prioClass} ${statusClass}">${divLabel}</a>`;
         });
 
         const killcashHtml = orderData.killcash ? `<span class="gow-killcash">🔥 💰 KILLCASH 💰 🔥</span>` : '';
-        
+
         let tinyFlagsHtml = '';
         if (invId && defId) {
             tinyFlagsHtml = `
@@ -375,7 +477,7 @@
             const currentHash = btoa(unescape(encodeURIComponent(orderData.instructions))).substring(0, 15);
             const instKey = `dismissed_inst_${orderData.battleId}`;
             const dismissedHash = GM_getValue(instKey, '');
-            
+
             if (currentHash !== dismissedHash) {
                 instructionsHtml = `
                     <div class="gow-col-center" id="gow-inst-box-${orderData.battleId}">
@@ -420,7 +522,7 @@
             return prioA - prioB;
         });
 
-        let allOrdersHtml = enrichedOrders.map(o => 
+        let allOrdersHtml = enrichedOrders.map(o =>
             buildOrderHtml(o, o.regionName, o.invId, o.defId, o.zoneIds, o.winningCountries)
         ).join('');
 
@@ -434,11 +536,11 @@
 
         if (onHome) {
             const homeMinTime = GM_getValue('gow_minimized_home_time', 0);
-            if (now - homeMinTime < 30 * 60 * 1000) { 
+            if (now - homeMinTime < 30 * 60 * 1000) {
                 isMinimized = GM_getValue('gow_minimized_home', false);
             } else {
                 isMinimized = false;
-                GM_setValue('gow_minimized_home', false); 
+                GM_setValue('gow_minimized_home', false);
             }
         } else {
             isMinimized = GM_getValue('gow_minimized', false);
@@ -449,8 +551,14 @@
 
         widget.innerHTML = `
             <div class="gow-header clickable" id="gow-header-toggle">
-                <div style="display:flex; align-items:center;"><span>eUK Gov Orders</span></div>
-                <span class="gow-toggle-btn">${toggleText}</span>
+                <div style="display:flex; align-items:baseline;">
+                    <span class="gow-title">eUK GOV ORDERS</span>
+                    <span class="gow-version-tag">${HEADER_META_HTML}</span>
+                </div>
+                <div class="gow-header-right">
+                    ${getUpdateBadgeHtml()}
+                    <span class="gow-toggle-btn">${toggleText}</span>
+                </div>
             </div>
             <div class="${containerClass}" id="gow-content-box">
                 ${allOrdersHtml}
@@ -459,26 +567,39 @@
 
         setupGeneralOrders();
 
+        const updateBtn = document.getElementById('gow-update-btn');
+        if (updateBtn) {
+            updateBtn.addEventListener('click', (e) => e.stopPropagation());
+        }
+
+        widget.querySelectorAll('.gow-close-inst').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                GM_setValue(btn.dataset.key, btn.dataset.hash);
+                const box = document.getElementById(btn.dataset.target);
+                if (box) box.remove();
+            });
+        });
+
         const toggleHeader = document.getElementById('gow-header-toggle');
         if (toggleHeader) {
             toggleHeader.addEventListener('click', () => {
                 const box = document.getElementById('gow-content-box');
                 const btn = widget.querySelector('.gow-toggle-btn');
                 const currentlyMin = box.classList.toggle('minimized');
-                
+
                 if (onHome) {
                     GM_setValue('gow_minimized_home', currentlyMin);
                     GM_setValue('gow_minimized_home_time', Date.now());
                 } else {
                     GM_setValue('gow_minimized', currentlyMin);
                 }
-                
+
                 if (btn) btn.textContent = currentlyMin ? '[+] Show' : '[-] Hide';
             });
         }
     }
 
-    // 🔒 Si el servidor deniega el acceso: borra TODO lo guardado en caché y oculta las órdenes
     function handleAccessDenied(message) {
         GM_setValue('gow_cached_enriched', null);
         GM_setValue('gow_notices_data', null);
@@ -487,24 +608,34 @@
         lastERepFetchTime = 0;
 
         const widget = getOrCreateWidget();
-        widget.innerHTML = `<div class="gow-header">eUK Gov Orders</div><div class="gow-loading" style="color:#e2403d;">🔒 ${message || 'Access Denied'}</div>`;
+        widget.innerHTML = `
+            <div class="gow-header">
+                <div style="display:flex; align-items:baseline;">
+                    <span class="gow-title">eUK GOV ORDERS</span>
+                    <span class="gow-version-tag">${HEADER_META_HTML}</span>
+                </div>
+                <div class="gow-header-right">
+                    ${getUpdateBadgeHtml()}
+                </div>
+            </div>
+            <div class="gow-loading" style="color:#e2403d;">🔒 ${escapeHtml(message || 'Access Denied')}</div>
+        `;
 
         const noticesList = document.getElementById('general-notices-list');
-        if (noticesList) noticesList.innerHTML = `<span style="color:#e2403d;">🔒 ${message || 'Access Denied'}</span>`;
+        if (noticesList) noticesList.innerHTML = `<span style="color:#e2403d;">🔒 ${escapeHtml(message || 'Access Denied')}</span>`;
         const badge = document.getElementById('notice-bell-badge');
         if (badge) badge.style.display = 'none';
     }
-    
-function notifySheetBattlesEnded(battleIds) {
+
+    function notifySheetBattlesEnded(battleIds) {
         if (!battleIds || battleIds.length === 0) return;
-        
-        // Pasamos los datos de seguridad para que el Sheet no bloquee la petición
+
         const citizenId = extractCitizenId();
         const userCountry = extractCitizenCountry();
-        const userName = extractCitizenName(); 
-        
+        const userName = extractCitizenName();
+
         const requestUrl = GOV_ORDERS_URL + "?action=close_battles&ids=" + battleIds.join(',') + "&citizenId=" + citizenId + "&country=" + encodeURIComponent(userCountry) + "&name=" + encodeURIComponent(userName);
-        
+
         GM_xmlhttpRequest({
             method: "GET",
             url: requestUrl
@@ -516,7 +647,6 @@ function notifySheetBattlesEnded(battleIds) {
         let enrichedOrders = [];
 
         ordersArray.forEach(orderData => {
-            // Si la batalla existe en eRepublik (está activa)
             if (data.battles && data.battles[orderData.battleId]) {
                 const b = data.battles[orderData.battleId];
                 let regionName = b.region.name;
@@ -524,7 +654,7 @@ function notifySheetBattlesEnded(battleIds) {
                 let defId = b.def.id;
                 let zoneIds = null;
                 let winningCountries = {};
-                
+
                 if (b.div) {
                     let sortedDivs = Object.keys(b.div).sort((a, b) => parseInt(a) - parseInt(b));
                     zoneIds = { 1: sortedDivs[0], 2: sortedDivs[1], 3: sortedDivs[2], 4: sortedDivs[3], 11: sortedDivs[sortedDivs.length - 1] };
@@ -534,19 +664,15 @@ function notifySheetBattlesEnded(battleIds) {
                         }
                     });
                 }
-                // Añadir solo si está activa
                 enrichedOrders.push({ ...orderData, regionName, invId, defId, zoneIds, winningCountries });
             } else {
-                // Si la batalla ya NO existe (ha terminado)
                 ghostBattleIds.push(orderData.battleId);
             }
         });
 
-        // Guardar estado actual
         GM_setValue('gow_cached_enriched', JSON.stringify(enrichedOrders));
         renderAllOrders(enrichedOrders);
 
-        // Avisar a Google Sheets de que hay batallas cerradas para que no vuelvan a aparecer
         if (ghostBattleIds.length > 0) {
             notifySheetBattlesEnded(ghostBattleIds);
         }
@@ -555,21 +681,21 @@ function notifySheetBattlesEnded(battleIds) {
     function checkBattleStatuses(ordersArray) {
         if (!isLoggedIn()) return;
         const now = Date.now();
-        
+
         if (cachedERepData && (now - lastERepFetchTime < EREP_CACHE_TIME_MS)) {
             processBattleData(ordersArray, cachedERepData);
             return;
         }
-        
+
         GM_xmlhttpRequest({
             method: "GET",
             url: "https://www.erepublik.com/en/military/campaignsJson/list",
-            onload: function(res) {
+            onload: function (res) {
                 try {
                     cachedERepData = JSON.parse(res.responseText);
                     lastERepFetchTime = Date.now();
                     processBattleData(ordersArray, cachedERepData);
-                } catch(e) {}
+                } catch (e) {}
             }
         });
     }
@@ -578,19 +704,18 @@ function notifySheetBattlesEnded(battleIds) {
         if (!isLoggedIn()) return;
         const citizenId = extractCitizenId();
         const userCountry = extractCitizenCountry();
-        const userName = extractCitizenName(); 
+        const userName = extractCitizenName();
         const requestUrl = GOV_ORDERS_URL + "?citizenId=" + citizenId + "&country=" + encodeURIComponent(userCountry) + "&name=" + encodeURIComponent(userName) + "&t=" + Date.now();
 
         GM_xmlhttpRequest({
             method: "GET",
             url: requestUrl,
-            onload: function(response) {
+            onload: function (response) {
                 try {
                     const parsed = JSON.parse(response.responseText);
                     if (Array.isArray(parsed)) {
                         checkBattleStatuses(parsed);
                     } else if (parsed && parsed.error) {
-                        // El servidor ha denegado el acceso: limpiar caché y ocultar órdenes
                         handleAccessDenied(parsed.error);
                     }
                 } catch (e) {}
@@ -609,15 +734,27 @@ function notifySheetBattlesEnded(battleIds) {
         const cachedData = GM_getValue('gow_cached_enriched', null);
 
         if (cachedData) {
-            try { renderAllOrders(JSON.parse(cachedData)); } catch(e) {}
+            try { renderAllOrders(JSON.parse(cachedData)); } catch (e) {}
         } else {
-            widget.innerHTML = `<div class="gow-header">eUK Gov Orders</div><div class="gow-loading">⏳ Loading official orders...</div>`;
+            widget.innerHTML = `
+                <div class="gow-header">
+                    <div style="display:flex; align-items:baseline;">
+                        <span class="gow-title">eUK GOV ORDERS</span>
+                        <span class="gow-version-tag">${HEADER_META_HTML}</span>
+                    </div>
+                    <div class="gow-header-right">
+                        ${getUpdateBadgeHtml()}
+                    </div>
+                </div>
+                <div class="gow-loading">⏳ Loading official orders...</div>
+            `;
         }
 
+        checkForScriptUpdates();
         setupGeneralOrders();
         syncOrders();
-        
-        setInterval(syncOrders, UPDATE_INTERVAL_MS);
+
+        setInterval(() => { if (!document.hidden) syncOrders(); }, UPDATE_INTERVAL_MS);
     }
 
     if (document.readyState === 'loading') {
